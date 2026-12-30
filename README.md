@@ -1,33 +1,67 @@
 # MARGO
 
-MARGO is a gene-anchored multimodal classifier for spatial transcriptomic regions.
-The molecular anchor combines Hallmark-guided query attention with a direct MLP
-readout of the **same selected gene vector**. An H&E branch learns a gated
-class-logit residual while the molecular anchor is frozen.
+**Identifying tissue regions in spatial transcriptomics with or without matched H&E**
 
-## Training Stages
+MARGO is a supervised PyTorch model for assigning a tissue label to each
+spatial transcriptomics spot. It supports binary localization (for example,
+tumor versus non-tumor) and multiclass annotation of predefined tissue regions.
+Gene expression alone is sufficient for prediction. When matched histology
+is available, a second training stage learns how to adjust the molecular prediction.
 
-1. Train the molecular anchor using spot-level class labels.
-2. Freeze the molecular anchor and train the H&E encoder, residual head and gate.
+[Framework](#framework) · [Quick start](#quick-start) · [Inputs](#inputs) · [Training](#training) · [Version history](#version-history)
 
-The gate is one scalar per spot: `a = 0.3 * sigmoid(MLP([e, h]))`.
-The final logits are the molecular logits plus `a * image_residual`.
-The bound constrains the gate, not the absolute residual magnitude.
-Labels supervise losses only, and are not model inputs at inference.
+## Framework
 
-## Install and Verify
+[![MARGO Figure 1: input modes, two-stage learning and spatial tissue predictions](docs/assets/Figure1.png)](docs/assets/Figure1.png)
 
-```bash
-python -m pip install -e '.[test]'
-python -m pytest -q
-python scripts/smoke.py --device cpu
+**Figure 1.** (a) Gene-only and multimodal inputs. (b) Molecular learning
+and optional H&E refinement. (c) Spatial predictions in BRCA, LUAD and RCC.
+
+**Stage I: complementary molecular evidence.** Both branches read the same
+selected genes. The query encoder uses 50 learned queries to aggregate gene
+tokens. Self-attention models interactions among queries before pooling and
+classification. A parallel MLP reads the expression vector directly. Adding
+their class logits gives `g = query_logits + direct_logits`. Gene-only inference
+stops here.
+
+The encoder adds `2 * pathway_mask` to attention scores before softmax.
+This Hallmark-derived bias does not exclude other genes. Learned query
+representations are not measurements of pathway activity.
+
+**Stage II: optional multimodal fusion.** The molecular branch is frozen.
+A CNN encodes each matched H&E patch into features `h`. The image branch
+predicts a class-specific residual, while the pooled molecular features `e`
+and image features determine a scalar weight for each spot:
+
+```text
+a = 0.3 * sigmoid(MLP(concat(e, h)))
+z = g + a * r(h)
 ```
 
-The package is `margo`; the distribution is `margo-st`. The implementation keeps
-the original molecular and correction state-dictionary keys for checkpoint reuse.
-See [migration notes](docs/MIGRATION.md) for compatibility and provenance.
+The constant 0.3 bounds the gate, not the magnitude of the correction.
+The separate image-only baseline does not use either molecular branch.
 
-## Explicit Modality Inputs
+## Quick start
+
+Install from the repository root. The distribution is `margo-st`; import it as
+`margo`. Conda manages the environment and dependencies. The editable install
+registers this local project without resolving dependencies a second time.
+
+```bash
+git clone https://github.com/Jian0110/MARGO.git
+cd MARGO
+conda create -n margo -c conda-forge python=3.11 pytorch numpy pillow pytest pip "setuptools>=68" wheel -y
+conda run -n margo python -m pip install --no-deps --no-build-isolation -e .
+conda run -n margo python -m pytest -q tests/test_model.py tests/test_modes.py
+conda run -n margo python scripts/smoke.py --device cpu
+conda run -n margo python -m margo.train --help
+```
+
+The smoke test runs all three modes on synthetic inputs. Look for
+`"passed": true`. This checks execution, not biological performance.
+Use `--device mps` or `--device cuda` only with a compatible PyTorch build.
+
+## Inputs
 
 | Mode | Required input | Training |
 | --- | --- | --- |
@@ -35,15 +69,19 @@ See [migration notes](docs/MIGRATION.md) for compatibility and provenance.
 | `gene` | Selected gene expression only | Molecular anchor only |
 | `image` | Labeled H&E patches only | Standalone CNN, projection and classifier |
 
-Image-only mode requires no expression matrix or Hallmark mask. It is a new
-standalone training configuration, not missing-gene inference through a previously
-trained multimodal checkpoint. Single-modality efficacy must be evaluated separately.
+Example manifest (illustrative rows only; include all classes in training):
 
-```bash
-python -m margo.train --modality image --manifest patches.csv --output results/he_run
-python -m margo.train --modality gene --manifest spots.csv --expression expression.npz --contract preprocessing.json --output results/gene_run
-python -m margo.train --modality multimodal --manifest spots.csv --expression expression.npz --contract preprocessing.json --output results/joint_run
+```csv
+spot_id,label,split,unit,image_path
+P01_A,0,train,P01,patches/P01_A.png
+P02_B,1,train,P02,patches/P02_B.png
+P03_C,0,val,P03,patches/P03_C.png
+P04_D,1,test,P04,patches/P04_D.png
 ```
+
+Use unique spot IDs and integer labels starting at zero with no gaps.
+Omit `image_path` for gene-only runs. Labels are training and evaluation
+targets, not inference features.
 
 The manifest needs `spot_id,label,split,unit`; image-bearing modes also need
 `image_path` (relative paths resolve from the manifest directory). Use `unit` for
@@ -58,21 +96,57 @@ and `train_spot_ids`. This checks declared alignment and provenance; it does not
 independently prove how an external expression matrix was generated. Do not pass
 raw counts or globally standardized values as if they satisfied this contract.
 
+## Training
+
+Replace the example paths with your prepared files. Use a new or empty
+output directory for each run. The seed below is illustrative.
+
+```bash
+# Gene expression only
+conda run -n margo python -m margo.train --modality gene \
+  --manifest spots.csv --expression expression.npz --contract preprocessing.json \
+  --seed 0 --output results/gene_run
+
+# Gene expression and aligned H&E patches
+conda run -n margo python -m margo.train --modality multimodal \
+  --manifest spots.csv --expression expression.npz --contract preprocessing.json \
+  --seed 0 --output results/joint_run
+
+# Standalone H&E baseline
+conda run -n margo python -m margo.train --modality image \
+  --manifest patches.csv --seed 0 --output results/he_run
+```
+
 Default per-stage budget: at most 50 epochs, minimum 10, patience 15 on unweighted
 validation CE with min delta 1e-4. Training CE uses train-only square-root inverse
 class-frequency weights. Test predictions are exported after stage selection.
 The portable trainer is a new runner, not a claim of exact replay of historical
 experiments (which used their recorded microbatch/accumulation and kernel settings).
 
-The smoke script uses synthetic inputs only. Use `--device mps` on Apple Silicon
-or `--device cuda` on a suitable GPU to verify a real training step per modality.
-It is not evidence of classification performance on biological data.
+### Outputs
 
-## Data and Evaluation
+| File | Contents |
+| --- | --- |
+| `config.json` | Run configuration |
+| `<stage>.pt` | Selected checkpoint for each training stage |
+| `history.csv` | Training and validation history |
+| `test_predictions.csv` | Spot ID, true label, unit and per-class probabilities |
+| `acceptance.json` | Run checks |
 
-Preprocessing is fitted on the training partition only. The selected gene order,
-normalization statistics, spot IDs and split membership must be saved and reused.
-H&E patches must match spot IDs. Histology features and expression are not
-interchangeable. Existing experiments are not replaced by migration smoke tests.
+Join predictions to the original spatial coordinates by `spot_id` for plotting.
+The trainer does not discover unknown anomaly classes or extract tissue
+patches from whole-slide images.
 
-Research software, not a clinically validated diagnostic tool.
+## Version history
+
+| Git revision | Changes |
+| --- | --- |
+| [v20261230](https://github.com/Jian0110/MARGO/tree/v20261230) · `28a6f4d` | Explicit gene-only and H&E-only training alongside multimodal training, with aligned manifest inputs. Python package version: `0.2.0`. |
+| [c7672d5](https://github.com/Jian0110/MARGO/commit/c7672d5) | Checkpoint-compatible molecular and correction modules and migration verification. |
+
+See [migration notes](docs/MIGRATION.md) for checkpoint compatibility.
+The Git tag identifies a repository snapshot, not a package version on PyPI.
+
+## License
+
+See [LICENSE](LICENSE). Research use: MARGO is not a clinically validated diagnostic tool.
